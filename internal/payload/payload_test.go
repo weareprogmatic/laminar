@@ -2,6 +2,7 @@ package payload
 
 import (
 	"bytes"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/url"
@@ -214,4 +215,63 @@ func mustParseURL(rawURL string) *url.URL {
 		panic(err)
 	}
 	return u
+}
+
+func TestMapToLambdaEncodesBinaryBody(t *testing.T) {
+	// A PNG-like payload that is not valid UTF-8 must arrive base64-encoded so
+	// JSON marshalling does not corrupt it.
+	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52}
+
+	tests := []struct {
+		name        string
+		contentType string
+		body        []byte
+		wantEncoded bool
+	}{
+		{"binary media type", "image/png", png, true},
+		{"binary bytes with octet-stream", "application/octet-stream", png, true},
+		{"valid utf-8 json", "application/json", []byte(`{"name":"test"}`), false},
+		{"valid utf-8 text", "text/plain", []byte("hello"), false},
+		{"invalid utf-8 json", "application/json", []byte{0xff, 0xfe}, true},
+		{"empty body", "image/png", nil, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			header := http.Header{}
+			if tt.contentType != "" {
+				header.Set("Content-Type", tt.contentType)
+			}
+			req := &http.Request{
+				Method:     "POST",
+				Host:       "localhost:8080",
+				URL:        mustParseURL("http://localhost:8080/"),
+				Header:     header,
+				Proto:      "HTTP/1.1",
+				RemoteAddr: "127.0.0.1:12345",
+				Body:       io.NopCloser(bytes.NewReader(tt.body)),
+			}
+
+			p, err := MapToLambda(req)
+			if err != nil {
+				t.Fatalf("MapToLambda() error = %v", err)
+			}
+
+			if p.IsBase64Encoded != tt.wantEncoded {
+				t.Fatalf("IsBase64Encoded = %v, want %v", p.IsBase64Encoded, tt.wantEncoded)
+			}
+
+			if tt.wantEncoded {
+				decoded, err := base64.StdEncoding.DecodeString(p.Body)
+				if err != nil {
+					t.Fatalf("Body is not valid base64: %v", err)
+				}
+				if !bytes.Equal(decoded, tt.body) {
+					t.Fatalf("decoded body = %v, want %v", decoded, tt.body)
+				}
+			} else if tt.body != nil && p.Body != string(tt.body) {
+				t.Fatalf("Body = %q, want %q", p.Body, string(tt.body))
+			}
+		})
+	}
 }

@@ -1,11 +1,14 @@
 package payload
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // MaxBodySize is the maximum request body size in bytes (6MB).
@@ -70,6 +73,7 @@ func MapToLambda(r *http.Request) (LambdaPayloadV2, error) {
 	}
 
 	var bodyStr string
+	var isBase64Encoded bool
 	if r.Body != nil {
 		limitedReader := io.LimitReader(r.Body, MaxBodySize+1)
 		bodyBytes, err := io.ReadAll(limitedReader)
@@ -79,7 +83,15 @@ func MapToLambda(r *http.Request) (LambdaPayloadV2, error) {
 		if len(bodyBytes) > MaxBodySize {
 			return LambdaPayloadV2{}, fmt.Errorf("request body exceeds maximum size of %d bytes", MaxBodySize)
 		}
-		bodyStr = string(bodyBytes)
+		// Match AWS Function URL behaviour: binary bodies (binary media types or
+		// bytes that are not valid UTF-8) are delivered base64-encoded so that
+		// json.Marshal does not replace invalid runes with U+FFFD.
+		if isBinaryBody(r.Header.Get("Content-Type"), bodyBytes) {
+			bodyStr = base64.StdEncoding.EncodeToString(bodyBytes)
+			isBase64Encoded = true
+		} else {
+			bodyStr = string(bodyBytes)
+		}
 		_ = r.Body.Close()
 	}
 
@@ -123,6 +135,37 @@ func MapToLambda(r *http.Request) (LambdaPayloadV2, error) {
 			TimeEpoch: now.UnixMilli(),
 		},
 		Body:            bodyStr,
-		IsBase64Encoded: false,
+		IsBase64Encoded: isBase64Encoded,
 	}, nil
+}
+
+// isBinaryBody reports whether a request body should be delivered base64-encoded.
+// A body is binary when its non-empty content type is not a text media type, or
+// when the bytes are not valid UTF-8 regardless of the declared type.
+func isBinaryBody(contentType string, body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	if !utf8.Valid(body) {
+		return true
+	}
+	if contentType == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	switch {
+	case mediaType == "application/json",
+		mediaType == "application/x-www-form-urlencoded",
+		mediaType == "application/xml",
+		mediaType == "application/javascript":
+		return false
+	case strings.HasPrefix(mediaType, "text/"),
+		strings.HasSuffix(mediaType, "+json"),
+		strings.HasSuffix(mediaType, "+xml"):
+		return false
+	}
+	return true
 }
